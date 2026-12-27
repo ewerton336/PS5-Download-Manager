@@ -267,8 +267,17 @@ static int write_file(const char *path, const char *data, size_t len)
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return 0;
     int ok = write(fd, data, len) == (ssize_t)len;
+    /* without this a PS5 that reboots can keep the new name and none of the data. A drive that cannot
+     * sync still gets the file: the .bak covers it */
+    if (ok && fsync(fd) != 0) log_line("dl: %s not synced (%s)", path, strerror(errno));
     if (close(fd) != 0) ok = 0;
-    if (ok && rename(tmp, path) != 0) ok = 0;
+    if (ok) {
+        char bak[FS_PATH_MAX + 320];
+        struct stat st;
+        snprintf(bak, sizeof(bak), "%s.bak", path);
+        if (stat(path, &st) == 0 && st.st_size > 0) rename(path, bak);
+        if (rename(tmp, path) != 0) ok = 0;
+    }
     if (!ok) unlink(tmp);
     return ok;
 }
@@ -299,6 +308,34 @@ static void record(const dl_t *d, int done)
 }
 
 /* ---------------------------------------------------------------- saved state */
+
+/* A state file written in full ends where its object ends; empty or cut short does not */
+static int whole(const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
+    return n > 1 && s[0] == '{' && s[n - 1] == '}';
+}
+
+/* A state file, or the copy before it when a reboot left it broken. A file that is simply not there was
+ * removed on purpose, unless its .tmp shows the swap was cut in half. */
+static char *read_state(const char *path)
+{
+    char other[FS_PATH_MAX + 320];
+    char *s = read_file(path);
+    if (whole(s)) return s;
+    snprintf(other, sizeof(other), "%s.tmp", path);
+    if (!s && !exists(other)) return NULL;
+    snprintf(other, sizeof(other), "%s.bak", path);
+    char *old = read_file(other);
+    if (!whole(old)) {
+        free(old);
+        return s;
+    }
+    log_line("dl: %s was unreadable, using the copy before it", path);
+    free(s);
+    return old;
+}
 
 static const struct { const char *key; size_t at, size; } k_opt[] = {
     { "cookie", offsetof(http_opts_t, cookie), sizeof(((http_opts_t *)0)->cookie) },
@@ -373,7 +410,7 @@ static void load_part(dl_t *d)
 {
     char path[FS_PATH_MAX + 300];
     part_path(d, path, sizeof(path), ".part.json");
-    char *s = read_file(path);
+    char *s = read_state(path);
     if (!s) return;
     d->size = json_num(s, "size", -1);
     d->ranges = json_bool(s, "ranges", 0);
@@ -420,7 +457,7 @@ static void load_queue(void)
     memset(g_dl, 0, sizeof(g_dl));
     for (int i = 0; i < MAX_DL; i++) g_dl[i].fd = -1;
     snprintf(path, sizeof(path), "%s/queue.json", g_state_dir);
-    char *s = read_file(path);
+    char *s = read_state(path);
     if (!s) return;
     g_next_id = (int)json_num(s, "next_id", 1);
     const char *p = json_get(s, "downloads"), *item;
@@ -1434,6 +1471,17 @@ static void pick_name(dl_t *d, const char *wanted)
     }
 }
 
+/* .part.json with the copies the save leaves beside it */
+static void delete_state(const char *json)
+{
+    static const char *const k_end[] = { "", ".bak", ".tmp" };
+    char path[FS_PATH_MAX + 320];
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s%s", json, k_end[i]);
+        unlink(path);
+    }
+}
+
 static void delete_files(const char *dir, const char *name)
 {
     char path[FS_PATH_MAX + 300];
@@ -1441,7 +1489,7 @@ static void delete_files(const char *dir, const char *name)
     snprintf(path, sizeof(path), "%s/%s.part", dir, name);
     unlink(path);
     snprintf(path, sizeof(path), "%s/%s.part.json", dir, name);
-    unlink(path);
+    delete_state(path);
 }
 
 /* The end of a run that was paused, cancelled or stopped for shutdown */
@@ -2100,7 +2148,7 @@ static void run(dl_t *d)
             fail(d, msg, 0);
             return;
         }
-        unlink(json);
+        delete_state(json);
         pthread_mutex_lock(&g_lock);
         d->state = ST_DONE;
         record(d, 1);

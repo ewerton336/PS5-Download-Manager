@@ -28,6 +28,20 @@ static int g_checks, g_failures;
 static char g_root[256], g_state[300], g_dl_dir[300];
 static int g_port;
 
+/* Every fsync of a state file's temporary copy, so the test can tell it happened before the rename */
+static int g_synced_queue, g_synced_part;
+
+int fsync(int fd)
+{
+    char link[64], path[600] = "";
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof(path) - 1);
+    if (n > 0) path[n] = 0;
+    if (strstr(path, "/queue.json.tmp")) __atomic_add_fetch(&g_synced_queue, 1, __ATOMIC_SEQ_CST);
+    if (strstr(path, ".part.json.tmp")) __atomic_add_fetch(&g_synced_part, 1, __ATOMIC_SEQ_CST);
+    return fdatasync(fd);
+}
+
 /* What the server does */
 static struct {
     pthread_mutex_t lock;
@@ -1107,6 +1121,130 @@ static void test_dl_in_order_head_hedge_rescues_slow_chunk(void)
     remove_file("game.bin");
 }
 
+/* A download paused part way, after two pauses so every state file has been written more than once */
+static view_t paused_twice(int *id)
+{
+    server(1, 0, 0, 4000);
+    *id = add("/files/game.bin", 4);
+    wait_for(*id, FILE_SIZE / 4);
+    dl_pause(*id);
+    wait_state(*id, "paused");
+    dl_resume(*id);
+    wait_for(*id, FILE_SIZE / 2);
+    dl_pause(*id);
+    wait_state(*id, "paused");
+    sleep_ms(600);
+    return view(*id);
+}
+
+/* What a PS5 that reboots before the data reaches the drive leaves behind: the name, with nothing in it */
+static void empty_file(const char *dir, const char *name)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (f) fclose(f);
+}
+
+static void test_dl_save_state_files_are_synced_before_replacing(void)
+{
+    /* arrange */
+    int id, queue = g_synced_queue, part = g_synced_part;
+    /* act */
+    paused_twice(&id);
+    /* assert */
+    check(g_synced_queue > queue, "durable: queue.json is synced before it replaces the old one");
+    check(g_synced_part > part, "durable: .part.json is synced before it replaces the old one");
+    dl_remove(id);
+}
+
+static void test_dl_init_empty_queue_file_restores_from_backup(void)
+{
+    /* arrange */
+    int id;
+    paused_twice(&id);
+    dl_stop();
+    empty_file(g_state, "queue.json");
+    /* act */
+    dl_init(g_state);
+    view_t loaded = view(id);
+    /* assert */
+    check(loaded.found && !strcmp(loaded.state, "paused"), "durable: an emptied queue.json does not lose the queue");
+    dl_remove(id);
+}
+
+static void test_dl_init_empty_part_file_restores_progress(void)
+{
+    /* arrange */
+    int id;
+    paused_twice(&id);
+    dl_stop();
+    empty_file(g_dl_dir, "game.bin.part.json");
+    /* act */
+    dl_init(g_state);
+    view_t loaded = view(id);
+    server(1, 0, 0, 0);
+    dl_resume(id);
+    view_t v = wait_for(id, 0);
+    /* assert */
+    check(loaded.done > 0, "durable: an emptied .part.json does not lose the progress");
+    check(!strcmp(v.state, "done") && file_matches("game.bin", 0), "durable: resumed from the backup, bytes match");
+    check(!exists_in_dl("game.bin.part.json") && !exists_in_dl("game.bin.part.json.bak"),
+          "durable: a finished download leaves no state file behind");
+    dl_remove(id);
+    remove_file("game.bin");
+}
+
+static void test_dl_cancel_after_saves_leaves_no_backup(void)
+{
+    /* arrange */
+    int id;
+    paused_twice(&id);
+    /* act */
+    dl_remove(id);
+    for (int i = 0; i < 500 && view(id).found; i++) sleep_ms(10);
+    /* assert */
+    check(!exists_in_dl("game.bin.part.json.bak") && !exists_in_dl("game.bin.part.json.tmp"),
+          "durable: cancel deletes the backup too");
+}
+
+static void test_dl_init_swap_interrupted_restores_from_backup(void)
+{
+    /* arrange: the reboot came after the old file was set aside and before the new one took its name */
+    int id;
+    paused_twice(&id);
+    dl_stop();
+    char path[600];
+    snprintf(path, sizeof(path), "%s/queue.json", g_state);
+    unlink(path);
+    empty_file(g_state, "queue.json.tmp");
+    /* act */
+    dl_init(g_state);
+    /* assert */
+    check(view(id).found, "durable: a swap cut in half does not lose the queue");
+    dl_remove(id);
+}
+
+static void test_dl_init_state_file_deleted_by_hand_ignores_backup(void)
+{
+    /* arrange */
+    int id;
+    paused_twice(&id);
+    dl_stop();
+    char path[600];
+    snprintf(path, sizeof(path), "%s/queue.json", g_state);
+    unlink(path);
+    /* act */
+    dl_init(g_state);
+    /* assert */
+    check(!view(id).found, "durable: a queue.json removed on purpose stays removed");
+    dl_stop();
+    remove_file("game.bin.part");
+    remove_file("game.bin.part.json");
+    remove_file("game.bin.part.json.bak");
+    dl_init(g_state);
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/ps5dm_dl_XXXXXX";
@@ -1159,6 +1297,12 @@ int main(void)
     test_dl_speed_limit_holds_and_comes_off();
     test_dl_headers_go_to_own_host_only();
     test_dl_add_outside_roots_refused();
+    test_dl_save_state_files_are_synced_before_replacing();
+    test_dl_init_empty_queue_file_restores_from_backup();
+    test_dl_init_empty_part_file_restores_progress();
+    test_dl_cancel_after_saves_leaves_no_backup();
+    test_dl_init_swap_interrupted_restores_from_backup();
+    test_dl_init_state_file_deleted_by_hand_ignores_backup();
     dl_stop();
 
     char cmd[400];
